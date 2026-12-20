@@ -7,7 +7,7 @@ import {
 import { parseGiftCards, BRANDS } from './giftparse.js';
 import { buildIcs, cardLabel } from './ics.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const IDLE_LOCK_MS = 2 * 60_000;
 const REVEAL_MS = 20_000;
 const CLIPBOARD_CLEAR_MS = 45_000;
@@ -158,7 +158,7 @@ document.addEventListener('visibilitychange', () => {
     if (dek && (vault?.settings.autoLock ?? 0) === 0 && !awayGranted) lock();
   } else {
     const allowed = Math.max((vault?.settings.autoLock ?? 0) * 1000, awayGranted ? AWAY_GRACE_MS : 0);
-    if (dek && Date.now() - hiddenAt >= allowed) lock();
+    if (dek && hiddenAt && Date.now() - hiddenAt >= allowed) lock();
     awayGranted = false;
     document.body.classList.remove('shield');
   }
@@ -902,9 +902,45 @@ async function eraseAll() {
   toast('Vault erased. Delete the Card Vault passkey in the Passwords app too.');
 }
 
+// ---------- app updates ----------
+// A new version installs in the background and waits. The bar below lets you switch to it;
+// switching reloads the page, which locks the vault (everything is already saved).
+let wantReload = false;
+
+function showUpdateBar(worker) {
+  if (document.querySelector('.update-bar')) return;
+  const bar = h('div', { class: 'update-bar', role: 'status' },
+    h('span', null, h('b', null, 'Update available'), h('small', null, 'The app restarts and locks')),
+    h('button', {
+      class: 'btn primary sm', onclick: (e) => {
+        e.currentTarget.disabled = true; e.currentTarget.textContent = 'Updating…';
+        wantReload = true;
+        worker.postMessage({ type: 'SKIP_WAITING' });
+      },
+    }, 'Update now'));
+  document.body.append(bar);
+  document.body.classList.add('has-update');
+}
+
+async function watchForUpdates() {
+  if (!('serviceWorker' in navigator)) return;
+  let reg;
+  try { reg = await navigator.serviceWorker.register('/sw.js'); } catch { return; }
+  const check = () => { if (reg.waiting && navigator.serviceWorker.controller) showUpdateBar(reg.waiting); };
+  check();
+  reg.addEventListener('updatefound', () => {
+    const w = reg.installing;
+    w?.addEventListener('statechange', () => { if (w.state === 'installed') check(); });
+  });
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (wantReload) location.reload(); });
+  const poll = () => { if (navigator.onLine !== false) reg.update().catch(() => {}); };
+  poll();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+}
+
 // ---------- boot ----------
 async function boot() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  watchForUpdates();
   try {
     meta = (await S.get('meta')) ?? null;
   } catch {
