@@ -123,3 +123,56 @@ export function fmtDate(d) {
 }
 
 export const DEFAULT_REMIND_AT = 9 * 60; // 09:00
+
+// ---- Paid bills, card expiry, annual fee, gift balance ----
+
+export const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+export const fromIso = (s) => (s ? new Date(`${s}T00:00:00`) : null);
+
+/** Has the bill due on `due` (a Date) been marked paid? */
+export const isPaid = (card, due) => !!due && (card.paidDues ?? []).some((p) => p.due === isoDay(due));
+
+/** The next due date that is not yet marked paid, within the next 3 cycles. */
+export function nextUnpaidDue(card, from = new Date()) {
+  return upcomingDues(card, from, 3).find((d) => !isPaid(card, d)) ?? null;
+}
+
+/** Last day of the card's expiry month, or null. */
+export function cardExpiryEnd(card) {
+  if (!card.expMonth || !card.expYear) return null;
+  return new Date(card.expYear, card.expMonth, 0);
+}
+
+export const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** Next date the fee reminder fires: the 1st of the month before the fee month. */
+export function nextFeeReminder(card, from = new Date()) {
+  if (!card.feeMonth) return null;
+  const start = dateOnly(from);
+  for (let y = start.getFullYear(); y <= start.getFullYear() + 2; y++) {
+    const d = new Date(y, card.feeMonth - 2, 1); // month index -1 rolls back a year correctly
+    if (d >= start) return d;
+  }
+  return null;
+}
+
+/** True from the 1st of the month before the fee month to the end of the fee month. */
+export function feeSoon(card, from = new Date()) {
+  if (!card.feeMonth) return false;
+  const t = dateOnly(from);
+  for (const y of [t.getFullYear() - 1, t.getFullYear(), t.getFullYear() + 1]) {
+    const startD = new Date(y, card.feeMonth - 2, 1), endD = new Date(y, card.feeMonth, 0);
+    if (t >= startD && t <= endD) return true;
+  }
+  return false;
+}
+
+export function giftSpent(g) {
+  return (g.spends ?? []).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+}
+
+/** Remaining balance, or null if the face value is unknown. */
+export function giftBalance(g) {
+  if (g.amount == null || g.amount === '') return null;
+  return Math.round((Number(g.amount) - giftSpent(g)) * 100) / 100;
+}

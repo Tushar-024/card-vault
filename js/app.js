@@ -3,11 +3,13 @@ import * as S from './store.js';
 import {
   NETWORKS, digits, detectNetwork, cardNetwork, luhnValid, formatNumber, last4, formatExpiry,
   parseExpiry, isExpired, hasDue, nextDue, daysUntil, fmtDate, DEFAULT_REMIND_AT,
+  isoDay, isPaid, nextUnpaidDue, cardExpiryEnd, feeSoon, MONTH_NAMES, giftBalance, giftSpent,
 } from './model.js';
+import { FORMATS, toSvg, validate as validateCode } from './barcode.js';
 import { parseGiftCards, BRANDS } from './giftparse.js';
 import { buildIcs, cardLabel } from './ics.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const IDLE_LOCK_MS = 2 * 60_000;
 const REVEAL_MS = 20_000;
 const CLIPBOARD_CLEAR_MS = 45_000;
@@ -22,7 +24,7 @@ let meta = null;   // stored key material (no secrets in the clear)
 let dek = null;    // vault key, only while unlocked
 let vault = null;  // decrypted { cards, gifts, settings }
 let tab = 'cards';
-const freshFilters = () => ({ cards: { q: '', chip: 'all' }, gifts: { q: '', chip: 'all' } });
+const freshFilters = () => ({ cards: { q: '', chip: 'all' }, gifts: { q: '', chip: 'all' }, loyalty: { q: '', chip: 'all' } });
 let filters = freshFilters();
 let stack = [];    // pushed screens: functions returning a DOM node
 let hiddenAt = 0;
@@ -68,6 +70,9 @@ const ICONS = {
   cal: 'M4 6h16v15H4zM4 10h16M8 3v4M16 3v4',
   paste: 'M9 4h6v3H9zM7 5H5v16h14V5h-2',
   search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-5-5',
+  loyalty: 'M4 5v14M7.5 5v14M10 5v14M14 5v14M16.5 5v14M20 5v14',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
 };
 function icon(name, cls = 'ic') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -114,13 +119,15 @@ async function copy(text, what) {
 }
 
 // ---------- persistence ----------
-async function save() {
+/** touch=false for changes that don't need a new backup (settings, backup time). */
+async function save({ touch = true } = {}) {
+  if (touch) vault.settings.lastChangeAt = Date.now();
   const box = await C.encryptJson(dek, vault);
   await S.put('vault', box);
 }
 
 function emptyVault() {
-  return { v: 1, cards: [], gifts: [], settings: { autoLock: 0, lastBackupAt: null } };
+  return { v: 1, cards: [], gifts: [], loyalty: [], settings: { autoLock: 0, lastBackupAt: null, lastChangeAt: null } };
 }
 
 // ---------- lock / unlock ----------
@@ -135,6 +142,7 @@ async function openVault(key) {
   const box = await S.get('vault');
   vault = box ? await C.decryptJson(key, box) : emptyVault();
   vault.settings ??= { autoLock: 0, lastBackupAt: null };
+  vault.loyalty ??= [];
   dek = key;
   bumpIdle();
   render();
@@ -237,7 +245,7 @@ function setupScreen() {
     h('div', { class: 'mark' }, icon('lock', 'ic big')),
     h('h1', null, pendingRestore ? 'Set a passphrase' : 'Create your vault'),
     h('p', { class: 'muted' }, pendingRestore
-      ? `Backup read: ${pendingRestore.cards.length} cards, ${pendingRestore.gifts.length} gift cards. Choose the passphrase for this phone.`
+      ? `Backup read: ${pendingRestore.cards.length} cards, ${pendingRestore.gifts.length} gift cards, ${pendingRestore.loyalty.length} loyalty cards. Choose the passphrase for this phone.`
       : 'Your cards are encrypted on this phone and never leave it. The passphrase opens the vault if Face ID is unavailable. It cannot be recovered, so write it down somewhere safe.'),
     form,
     !pendingRestore && h('button', { class: 'link', onclick: () => restoreFlow(true) }, 'Restore from a backup instead'));
@@ -298,7 +306,7 @@ function tabBar() {
     class: `tab ${tab === id ? 'on' : ''}`, 'aria-current': tab === id ? 'page' : null,
     onclick: () => { tab = id; stack = []; render(); window.scrollTo(0, 0); },
   }, icon(ic), h('span', null, label));
-  return h('nav', { class: 'tabs' }, t('cards', 'Cards', 'card'), t('gifts', 'Gift cards', 'gift'), t('more', 'More', 'more'));
+  return h('nav', { class: 'tabs' }, t('cards', 'Cards', 'card'), t('gifts', 'Gift cards', 'gift'), t('loyalty', 'Loyalty', 'loyalty'), t('more', 'More', 'more'));
 }
 
 let revealTimers = [];
@@ -313,7 +321,7 @@ function render() {
   }
   if (!dek) return root.append(lockedScreen());
   if (stack.length) return root.append(stack[stack.length - 1]());
-  const body = tab === 'cards' ? cardsTab() : tab === 'gifts' ? giftsTab() : moreTab();
+  const body = tab === 'cards' ? cardsTab() : tab === 'gifts' ? giftsTab() : tab === 'loyalty' ? loyaltyTab() : moreTab();
   root.append(body, tabBar());
 }
 
@@ -339,12 +347,28 @@ function plainRow(label, value, extra) {
 }
 
 // ---------- credit cards ----------
-function dueChip(card) {
-  if (!hasDue(card)) return null;
-  const d = nextDue(card);
-  const n = daysUntil(d);
-  const txt = n === 0 ? 'Due today' : n === 1 ? 'Due tomorrow' : `Due in ${n} days`;
-  return h('span', { class: `chip ${n <= 3 ? 'warn' : ''}` }, txt);
+const EXPIRY_WARN_DAYS = 60;
+
+function dueText(n) {
+  return n === 0 ? 'Due today' : n === 1 ? 'Due tomorrow' : `Due in ${n} days`;
+}
+
+/** Status chips in the corner of a card: expiry, bill, annual fee. */
+function cardChips(card) {
+  const chips = [];
+  const expEnd = cardExpiryEnd(card);
+  if (expEnd) {
+    const n = daysUntil(expEnd);
+    if (n < 0) chips.push(h('span', { class: 'chip bad' }, 'Expired'));
+    else if (n <= EXPIRY_WARN_DAYS) chips.push(h('span', { class: 'chip warn' }, `Expires in ${n} days`));
+  }
+  if (hasDue(card)) {
+    const due = nextDue(card);
+    if (isPaid(card, due)) chips.push(h('span', { class: 'chip ok' }, icon('check', 'ic xs'), 'Paid'));
+    else { const n = daysUntil(due); chips.push(h('span', { class: `chip ${n <= 3 ? 'warn' : ''}` }, dueText(n))); }
+  }
+  if (feeSoon(card)) chips.push(h('span', { class: 'chip' }, `Fee in ${MONTH_NAMES[card.feeMonth - 1].slice(0, 3)}`));
+  return chips.length ? h('div', { class: 'chip-col' }, chips) : null;
 }
 
 function cardFace(card, { big = false } = {}) {
@@ -389,12 +413,19 @@ const DUE_SOON_DAYS = 7;
 const EXPIRING_DAYS = 30;
 
 function cardMatches(c, f) {
-  if (f.chip === 'due') { const d = hasDue(c) && nextDue(c); if (!d || daysUntil(d) > DUE_SOON_DAYS) return false; }
+  if (f.chip === 'due') { const d = hasDue(c) && nextDue(c); if (!d || isPaid(c, d) || daysUntil(d) > DUE_SOON_DAYS) return false; }
   else if (f.chip.startsWith('bank:') && c.bank !== f.chip.slice(5)) return false;
   const q = norm(f.q).trim();
   if (!q) return true;
-  const hay = norm([c.bank, c.name, c.holder, NETWORKS[cardNetwork(c)], last4(c.number), c.notes].join(' '));
+  const hay = norm([c.bank, c.name, c.holder, NETWORKS[cardNetwork(c)], last4(c.number), c.notes, c.rewards].join(' '));
   return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
+/** The rewards line that matches the search, so "which card for fuel?" shows the answer under each card. */
+function rewardHit(c, q) {
+  const words = norm(q).trim().split(/\s+/).filter(Boolean);
+  if (!words.length || !c.rewards) return null;
+  return c.rewards.split('\n').map((l) => l.trim()).find((l) => words.some((w) => norm(l).includes(w))) ?? null;
 }
 
 function cardsTab() {
@@ -406,13 +437,14 @@ function cardsTab() {
   const fill = () => {
     const shown = cards.filter((c) => cardMatches(c, f));
     list.replaceChildren(...(shown.length
-      ? shown.map((c) => h('button', { class: 'cc-item', onclick: () => push(() => cardDetail(c.id)) }, cardFace(c), dueChip(c)))
+      ? shown.map((c) => { const hit = rewardHit(c, f.q); return h('div', { class: 'cc-wrap' }, h('button', { class: 'cc-item', onclick: () => push(() => cardDetail(c.id)) }, cardFace(c), cardChips(c)), hit && h('p', { class: 'reward-hit' }, icon('check', 'ic xs'), hit)); })
       : [h('p', { class: 'none muted' }, f.chip === 'due' && !f.q ? `No bills due in the next ${DUE_SOON_DAYS} days.` : 'No cards match.')]));
   };
   return h('div', { class: 'page' },
     topBar('Cards'),
     h('div', { class: 'head' }, h('h1', null, 'Cards'), h('button', { class: 'btn primary sm', onclick: () => push(() => cardForm()) }, icon('plus'), 'Add')),
-    cards.length > 1 && filterBar(f, chips, fill, 'Search bank, card, last 4'),
+    backupNudge(),
+    cards.length > 1 && filterBar(f, chips, fill, 'Search bank, card, last 4, reward'),
     cards.length
       ? (fill(), list)
       : h('div', { class: 'empty' }, h('p', null, 'No cards yet.'), h('p', { class: 'muted' }, 'Tip: in the card number field, iOS can scan the card with the camera from the AutoFill bar or with Scan Text.')));
@@ -433,13 +465,13 @@ function cardDetail(id) {
       cardFace(card, { big: true }),
       h('div', { class: 'group' },
         secretRow('Card number', digits(card.number), { display: (v) => formatNumber(v, net), masked: `•••• •••• •••• ${last4(card.number)}` }),
-        plainRow('Expiry', formatExpiry(card.expMonth, card.expYear), card.expMonth && h('div', { class: 'fa' }, h('button', { class: 'iconbtn', 'aria-label': 'Copy expiry', onclick: () => copy(formatExpiry(card.expMonth, card.expYear), 'Expiry') }, icon('copy')))),
+        plainRow('Expiry', expiryText(card), card.expMonth && h('div', { class: 'fa' }, h('button', { class: 'iconbtn', 'aria-label': 'Copy expiry', onclick: () => copy(formatExpiry(card.expMonth, card.expYear), 'Expiry') }, icon('copy')))),
         card.cvv && secretRow('CVV', card.cvv, { masked: '•'.repeat(card.cvv.length) }),
         plainRow('Name on card', card.holder, h('div', { class: 'fa' }, h('button', { class: 'iconbtn', 'aria-label': 'Copy name', onclick: () => copy(card.holder, 'Name') }, icon('copy')))),
         plainRow('Network', NETWORKS[net])),
-      due && h('div', { class: 'group' },
-        plainRow('Next payment due', `${fmtDate(due)} · ${dueRule}`),
-        plainRow('Reminders', remindText(card))),
+      due && paymentGroup(card, due, dueRule),
+      cardInfoGroup(card),
+      card.rewards && h('div', { class: 'group' }, h('div', { class: 'field col' }, h('span', { class: 'lbl' }, 'Rewards and benefits'), h('p', { class: 'notes' }, card.rewards))),
       card.notes && h('div', { class: 'group' }, h('div', { class: 'field col' }, h('span', { class: 'lbl' }, 'Notes'), h('p', { class: 'notes' }, card.notes))),
       h('div', { class: 'row-btns' },
         h('button', {
@@ -451,6 +483,47 @@ function cardDetail(id) {
             vault.cards = vault.cards.filter((c) => c.id !== id); await save(); stack = []; render(); toast('Card deleted');
           },
         }, 'Delete'))));
+}
+
+function expiryText(card) {
+  const base = formatExpiry(card.expMonth, card.expYear);
+  const end = cardExpiryEnd(card);
+  if (!end) return base;
+  const n = daysUntil(end);
+  if (n < 0) return `${base} · expired`;
+  if (n <= EXPIRY_WARN_DAYS) return `${base} · expires in ${n} days`;
+  return base;
+}
+
+function paymentGroup(card, due, dueRule) {
+  const iso = isoDay(due);
+  const paid = (card.paidDues ?? []).find((p) => p.due === iso);
+  const setPaid = async (on) => {
+    const rest = (card.paidDues ?? []).filter((p) => p.due !== iso);
+    card.paidDues = on ? [...rest, { due: iso, at: Date.now() }].slice(-24) : rest;
+    await save(); render(); toast(on ? `Marked paid for ${fmtDate(due)}` : 'Marked unpaid');
+  };
+  const following = paid ? nextUnpaidDue(card) : null;
+  return h('div', { class: 'group' },
+    h('div', { class: 'field' },
+      h('div', { class: 'fl' }, h('span', { class: 'lbl' }, 'Next payment due'), h('span', { class: 'val' }, fmtDate(due)), h('span', { class: 'lbl' }, dueRule)),
+      paid
+        ? h('button', { class: 'btn ghost sm', onclick: () => setPaid(false) }, 'Undo')
+        : h('button', { class: 'btn primary sm', onclick: () => setPaid(true) }, icon('check'), 'Mark paid')),
+    paid && plainRow('Status', `Paid, marked on ${fmtDate(new Date(paid.at))}`),
+    following && plainRow('Following due date', fmtDate(following)),
+    plainRow('Reminders', remindText(card)));
+}
+
+function cardInfoGroup(card) {
+  const rows = [];
+  if (card.creditLimit) rows.push(plainRow('Credit limit', money(card.creditLimit)));
+  if (card.annualFee || card.feeMonth) {
+    const parts = [card.annualFee ? money(card.annualFee) : 'Annual fee', card.feeMonth && `charged in ${MONTH_NAMES[card.feeMonth - 1]}`].filter(Boolean);
+    rows.push(plainRow('Annual fee', parts.join(', ')));
+    if (card.feeWaiverSpend) rows.push(plainRow('Fee waived at', `${money(card.feeWaiverSpend)} spend in the card year`));
+  }
+  return rows.length ? h('div', { class: 'group' }, rows) : null;
 }
 
 function remindText(card) {
@@ -479,6 +552,13 @@ function cardForm(existing) {
     h('option', { value: '' }, 'Detect from number'),
     Object.entries(NETWORKS).map(([k, v]) => h('option', { value: k, selected: c.network === k }, v)));
   const notes = h('textarea', { name: 'notes', rows: 3, value: c.notes ?? '' });
+  const money_ = (name, v, ph) => h('input', { name, type: 'number', inputmode: 'numeric', min: 0, step: 1, placeholder: ph, value: v ?? '' });
+  const limit = money_('limit', c.creditLimit, '5,00,000');
+  const fee = money_('fee', c.annualFee, '2,500');
+  const waiver = money_('waiver', c.feeWaiverSpend, '3,00,000');
+  const feeMonth = h('select', { name: 'feeMonth' }, h('option', { value: '' }, 'Not set'),
+    MONTH_NAMES.map((m, i) => h('option', { value: i + 1, selected: c.feeMonth === i + 1 }, m)));
+  const rewards = h('textarea', { name: 'rewards', rows: 3, placeholder: 'One per line, e.g.\nSwiggy, Zomato 10x\nFuel surcharge waiver\n8 lounge visits a year', value: c.rewards ?? '' });
 
   const dueMode = h('select', { name: 'dueMode' },
     h('option', { value: '' }, 'No reminder'),
@@ -532,7 +612,11 @@ function cardForm(existing) {
         ({ m: em, y: ey } = pe);
       }
       const [hh, mm] = (time.value || '09:00').split(':').map(Number);
+      const amountOrNull = (el) => (el.value === '' ? null : Math.max(0, Number(el.value)));
       const rec = {
+        ...c,
+        creditLimit: amountOrNull(limit), annualFee: amountOrNull(fee), feeWaiverSpend: amountOrNull(waiver), feeMonth: feeMonth.value ? +feeMonth.value : null,
+        rewards: rewards.value.trim(),
         id: c.id ?? crypto.randomUUID(), addedAt: c.addedAt ?? Date.now(), pinned: c.pinned ?? false,
         number: d, expMonth: em, expYear: ey, cvv: digits(cvv.value), holder: holder.value.trim(),
         bank: bank.value.trim(), name: name.value.trim(), network: netSel.value || null, notes: notes.value.trim(),
@@ -561,6 +645,11 @@ function cardForm(existing) {
   input('Network', netSel),
   h('h3', { class: 'sect' }, 'Bill due date'),
   input('Due date', dueMode), dayBox, billBox, remindBox,
+  h('h3', { class: 'sect' }, 'Limit and fees'),
+  input('Credit limit (₹)', limit),
+  h('div', { class: 'two' }, input('Annual fee (₹)', fee), input('Fee charged in', feeMonth)),
+  input('Fee waived at spend of (₹)', waiver, h('span', { class: 'hint' }, 'You get a reminder on the 1st of the month before the fee.')),
+  input('Rewards and benefits', rewards, h('span', { class: 'hint' }, 'Searchable from the Cards list: try "fuel" or "lounge".')),
   input('Notes', notes),
   err,
   h('button', { class: 'btn primary wide', type: 'submit' }, existing ? 'Save changes' : 'Add card'));
@@ -574,7 +663,8 @@ const isoToDmy = (s) => (s ? s.split('-').reverse().join('/') : '');
 const money = (n) => (n == null || n === '' ? '' : `₹${Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
 
 function giftState(g) {
-  if (g.used) return 'used';
+  const bal = giftBalance(g);
+  if (g.used || (bal != null && bal <= 0)) return 'used';
   if (g.expiry && g.expiry < todayIso()) return 'expired';
   return 'active';
 }
@@ -584,7 +674,7 @@ function giftItem(g) {
   const days = g.expiry ? daysUntil(new Date(g.expiry + 'T00:00:00')) : null;
   return h('button', { class: `gift-item ${st}`, onclick: () => push(() => giftDetail(g.id)) },
     h('div', { class: 'gi-main' }, h('span', { class: 'gi-brand' }, g.brand || 'Gift card'), h('span', { class: 'gi-code mono' }, '…', String(g.code).slice(-4))),
-    h('div', { class: 'gi-side' }, h('span', { class: 'gi-amt' }, money(g.amount)),
+    h('div', { class: 'gi-side' }, h('span', { class: 'gi-amt' }, money(giftBalance(g) ?? g.amount), giftSpent(g) > 0 && h('small', { class: 'gi-of' }, ` of ${money(g.amount)}`)),
       st === 'active' && g.expiry && h('span', { class: `gi-exp ${days <= 30 ? 'warn' : ''}` }, days <= 30 ? `${days} days left` : `till ${isoToDmy(g.expiry)}`),
       st !== 'active' && h('span', { class: 'gi-exp' }, st === 'used' ? 'Used' : 'Expired')));
 }
@@ -595,7 +685,7 @@ function giftMatches(g, f) {
   } else if (f.chip.startsWith('brand:') && g.brand !== f.chip.slice(6)) return false;
   const q = norm(f.q).trim();
   if (!q) return true;
-  const hay = norm([g.brand, String(g.code).slice(-4), g.amount, g.notes].join(' '));
+  const hay = norm([g.brand, String(g.code).slice(-4), g.amount, giftBalance(g), g.notes].join(' '));
   return q.split(/\s+/).every((w) => hay.includes(w));
 }
 
@@ -613,7 +703,7 @@ function giftsTab() {
     const shown = gifts.filter((g) => giftMatches(g, f));
     const active = shown.filter((g) => giftState(g) === 'active');
     const old = shown.filter((g) => giftState(g) !== 'active');
-    const total = active.reduce((s, g) => s + (Number(g.amount) || 0), 0);
+    const total = active.reduce((s, g) => s + (giftBalance(g) ?? 0), 0);
     totalBox.hidden = !active.length;
     totalBox.replaceChildren(h('span', { class: 'muted' }, `${active.length} active`), h('b', null, money(total)));
     activeList.replaceChildren(...(active.length ? active.map(giftItem)
@@ -641,7 +731,10 @@ function giftDetail(id) {
   return h('div', { class: 'page' },
     topBar(g.brand || 'Gift card', { back: true, actions: [h('button', { class: 'btn ghost sm', onclick: () => push(() => giftForm(g)) }, 'Edit')] }),
     h('div', { class: 'detail' },
-      h('div', { class: 'gift-hero' }, h('span', null, g.brand || 'Gift card'), h('b', null, money(g.amount) || '—')),
+      h('div', { class: 'gift-hero' }, h('span', null, g.brand || 'Gift card'),
+        h('div', null, h('b', null, money(giftBalance(g) ?? g.amount) || '—'), giftSpent(g) > 0 && h('small', null, ` left of ${money(g.amount)}`))),
+      g.amount != null && giftState(g) !== 'expired' && h('button', { class: 'btn primary', onclick: () => push(() => spendScreen(g.id)) }, icon('plus'), 'Record a spend'),
+      spendsGroup(g),
       h('div', { class: 'group' },
         secretRow('Code', g.code, { masked: `•••• ${String(g.code).slice(-4)}` }),
         g.pin && secretRow('PIN', g.pin, { masked: '•'.repeat(String(g.pin).length) }),
@@ -656,6 +749,47 @@ function giftDetail(id) {
             vault.gifts = vault.gifts.filter((x) => x.id !== id); await save(); stack = []; render(); toast('Gift card deleted');
           },
         }, 'Delete'))));
+}
+
+function spendsGroup(g) {
+  const spends = [...(g.spends ?? [])].sort((a, b) => b.at - a.at);
+  if (!spends.length) return null;
+  return h('div', { class: 'group' },
+    h('div', { class: 'field' }, h('span', { class: 'lbl' }, `Spends (${money(giftSpent(g))})`)),
+    spends.map((x) => h('div', { class: 'field' },
+      h('div', { class: 'fl' }, h('span', { class: 'val' }, `−${money(x.amount)}`), h('span', { class: 'lbl' }, [fmtDate(new Date(x.at)), x.note].filter(Boolean).join(' · '))),
+      h('button', {
+        class: 'iconbtn', 'aria-label': 'Delete spend', onclick: async () => {
+          if (!(await confirmBox('Delete this spend?', `${money(x.amount)} goes back on the balance.`, 'Delete', true))) return;
+          g.spends = g.spends.filter((y) => y.id !== x.id); await save(); render();
+        },
+      }, icon('trash')))));
+}
+
+function spendScreen(id) {
+  const g = vault.gifts.find((x) => x.id === id);
+  const bal = giftBalance(g);
+  const amt = h('input', { type: 'number', inputmode: 'decimal', min: 0, step: '0.01', placeholder: String(bal) });
+  const note = h('input', { autocomplete: 'off', placeholder: 'e.g. Shoes' });
+  const err = h('p', { class: 'err', role: 'alert' });
+  return h('div', { class: 'page' }, topBar('Record a spend', { back: true }),
+    h('form', {
+      class: 'stack form', onsubmit: async (e) => {
+        e.preventDefault(); err.textContent = '';
+        const n = Math.round(Number(amt.value) * 100) / 100;
+        if (!(n > 0)) return (err.textContent = 'Enter the amount spent.');
+        if (n > bal) return (err.textContent = `That is more than the balance of ${money(bal)}.`);
+        g.spends = [...(g.spends ?? []), { id: crypto.randomUUID(), at: Date.now(), amount: n, note: note.value.trim() }];
+        await save(); pop();
+        const left = giftBalance(g);
+        toast(left <= 0 ? 'Balance used up: moved to Used' : `${money(left)} left`);
+      },
+    },
+    h('p', { class: 'muted' }, `${g.brand || 'Gift card'} balance: ${money(bal)}`),
+    input('Amount spent (₹)', amt),
+    h('button', { type: 'button', class: 'link', onclick: () => { amt.value = String(bal); } }, `Spent it all (${money(bal)})`),
+    input('What for (optional)', note), err,
+    h('button', { class: 'btn primary wide', type: 'submit' }, 'Save spend')));
 }
 
 function giftFields(g = {}) {
@@ -684,7 +818,7 @@ function giftForm(existing) {
       e.preventDefault();
       const v = f.read();
       if (!v.code) return (err.textContent = 'Enter the code.');
-      const rec = { id: g.id ?? crypto.randomUUID(), addedAt: g.addedAt ?? Date.now(), used: g.used ?? false, ...v, notes: notes.value.trim() };
+      const rec = { ...g, id: g.id ?? crypto.randomUUID(), addedAt: g.addedAt ?? Date.now(), used: g.used ?? false, ...v, notes: notes.value.trim() };
       const i = vault.gifts.findIndex((x) => x.id === rec.id);
       if (i >= 0) vault.gifts[i] = rec; else vault.gifts.push(rec);
       await save();
@@ -735,13 +869,134 @@ function pasteScreen() {
     h('div', { class: 'stack form' }, pasteBtn, ta, h('p', { class: 'hint' }, 'The text is read on this phone only and is not kept after you leave this screen.'), out));
 }
 
+// ---------- loyalty and membership cards ----------
+const PROGRAMS = ['Starbucks Rewards', 'Air India Maharaja Club', 'IndiGo BluChip', 'Club Vistara', 'Decathlon', 'Shoppers Stop First Citizen',
+  'Lifestyle Rewards', 'Reliance One', 'Tata Neu', 'More Rewards', 'DMart', 'Spencer\'s', 'Croma', 'Nykaa Prive', 'Taj InnerCircle',
+  'Marriott Bonvoy', 'IHG One Rewards', 'Hilton Honors', 'Gym membership', 'Library card', 'Parking pass'];
+
+function loyaltyMatches(l, f) {
+  const q = norm(f.q).trim();
+  if (!q) return true;
+  const hay = norm([l.name, l.number, l.holder, l.notes].join(' '));
+  return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
+function loyaltyTab() {
+  const items = [...vault.loyalty].sort((a, b) => a.name.localeCompare(b.name));
+  const f = filters.loyalty;
+  const list = h('div', { class: 'gift-list' });
+  const fill = () => {
+    const shown = items.filter((l) => loyaltyMatches(l, f));
+    list.replaceChildren(...(shown.length ? shown.map((l) => h('button', { class: 'gift-item', onclick: () => push(() => loyaltyDetail(l.id)) },
+      h('div', { class: 'gi-main' }, h('span', { class: 'gi-brand' }, l.name), h('span', { class: 'gi-code mono' }, l.number)),
+      h('div', { class: 'gi-side' }, h('span', { class: 'gi-exp' }, l.format === 'none' ? 'Number' : l.format === 'qr' ? 'QR' : 'Barcode'))))
+      : [h('p', { class: 'none muted' }, 'No loyalty cards match.')]));
+  };
+  if (items.length) fill();
+  return h('div', { class: 'page' },
+    topBar('Loyalty'),
+    h('div', { class: 'head' }, h('h1', null, 'Loyalty'), h('button', { class: 'btn primary sm', onclick: () => push(() => loyaltyForm()) }, icon('plus'), 'Add')),
+    items.length > 1 && filterBar(f, [], fill, 'Search name or number'),
+    items.length ? list
+      : h('div', { class: 'empty' }, h('p', null, 'No loyalty cards yet.'), h('p', { class: 'muted' }, 'Store membership and rewards cards, and show the barcode or QR code at the counter.')));
+}
+
+function loyaltyDetail(id) {
+  const l = vault.loyalty.find((x) => x.id === id);
+  if (!l) { stack.pop(); return loyaltyTab(); }
+  let code = null;
+  try { code = toSvg(l.format, l.number); } catch { code = h('p', { class: 'err' }, 'This number cannot be drawn in the chosen format. Edit the card to pick another.'); }
+  return h('div', { class: 'page' },
+    topBar(l.name, { back: true, actions: [h('button', { class: 'btn ghost sm', onclick: () => push(() => loyaltyForm(l)) }, 'Edit')] }),
+    h('div', { class: 'detail' },
+      h('div', { class: `scan ${l.format}` },
+        h('span', { class: 'scan-name' }, l.name),
+        code,
+        h('span', { class: 'scan-num mono' }, l.number),
+        code && h('span', { class: 'scan-hint' }, 'Turn screen brightness up if the scanner struggles')),
+      h('div', { class: 'group' },
+        plainRow('Number', l.number, h('div', { class: 'fa' }, h('button', { class: 'iconbtn', 'aria-label': 'Copy number', onclick: () => copy(l.number, 'Number') }, icon('copy')))),
+        plainRow('Name on card', l.holder),
+        plainRow('Format', FORMATS[l.format])),
+      l.notes && h('div', { class: 'group' }, h('div', { class: 'field col' }, h('span', { class: 'lbl' }, 'Notes'), h('p', { class: 'notes' }, l.notes))),
+      h('button', {
+        class: 'btn danger wide', onclick: async () => {
+          if (!(await confirmBox('Delete this loyalty card?', l.name, 'Delete', true))) return;
+          vault.loyalty = vault.loyalty.filter((x) => x.id !== id); await save(); stack = []; render(); toast('Loyalty card deleted');
+        },
+      }, 'Delete')));
+}
+
+function loyaltyForm(existing) {
+  const l = existing ?? {};
+  const name = h('input', { list: 'programs', autocomplete: 'off', value: l.name ?? '', placeholder: 'Starbucks Rewards' });
+  const number = h('input', { autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', autocorrect: 'off', value: l.number ?? '', placeholder: 'Member number' });
+  const holder = h('input', { autocomplete: 'off', value: l.holder ?? '' });
+  const format = h('select', null, Object.entries(FORMATS).map(([k, v]) => h('option', { value: k, selected: (l.format ?? 'code128') === k }, v)));
+  const notes = h('textarea', { rows: 3, value: l.notes ?? '' });
+  const preview = h('div', { class: 'scan small-scan' });
+  const err = h('p', { class: 'err', role: 'alert' });
+  const sync = () => {
+    err.textContent = '';
+    const v = number.value.trim();
+    if (!v || format.value === 'none') { preview.hidden = true; return; }
+    try { preview.replaceChildren(toSvg(format.value, v)); preview.hidden = false; } catch (x) { preview.hidden = true; err.textContent = x.message; }
+  };
+  number.addEventListener('input', sync); format.addEventListener('change', sync);
+  const form = h('form', {
+    class: 'stack form', onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = '';
+      const rec = { ...l, id: l.id ?? crypto.randomUUID(), addedAt: l.addedAt ?? Date.now(), name: name.value.trim(), number: number.value.trim(), holder: holder.value.trim(), format: format.value, notes: notes.value.trim() };
+      if (!rec.name) return (err.textContent = 'Enter the program name.');
+      if (!rec.number) return (err.textContent = 'Enter the card or member number.');
+      try { validateCode(rec.format, rec.number); } catch (x) { return (err.textContent = x.message); }
+      const i = vault.loyalty.findIndex((x) => x.id === rec.id);
+      if (i >= 0) vault.loyalty[i] = rec; else vault.loyalty.push(rec);
+      await save();
+      stack = [() => loyaltyDetail(rec.id)];
+      render(); toast(existing ? 'Saved' : 'Loyalty card added');
+    },
+  },
+  input('Program', name), h('datalist', { id: 'programs' }, PROGRAMS.map((p) => h('option', { value: p }))),
+  input('Card or member number', number, h('span', { class: 'hint' }, 'Tip: iOS Scan Text in the keyboard can read the number off the card.')),
+  input('Show as', format, h('span', { class: 'hint' }, 'Match what is printed on the card. Most store cards use Code 128; product-style 13-digit codes are EAN-13.')),
+  preview,
+  input('Name on card', holder),
+  input('Notes', notes), err,
+  h('button', { class: 'btn primary wide', type: 'submit' }, existing ? 'Save changes' : 'Add loyalty card'));
+  sync();
+  return h('div', { class: 'page' }, topBar(existing ? 'Edit loyalty card' : 'Add loyalty card', { back: true }), form);
+}
+
+// ---------- backup reminder ----------
+const BACKUP_NUDGE_DAYS = 7;
+
+function backupNudge() {
+  const s = vault.settings;
+  const items = vault.cards.length + vault.gifts.length + vault.loyalty.length;
+  if (!items || (s.backupSnoozeUntil ?? 0) > Date.now()) return null;
+  const changed = !s.lastBackupAt || (s.lastChangeAt ?? 0) > s.lastBackupAt;
+  const stale = !s.lastBackupAt || Date.now() - s.lastBackupAt > BACKUP_NUDGE_DAYS * 86400000;
+  if (!changed || !stale) return null;
+  const text = s.lastBackupAt
+    ? `Your last backup is from ${fmtDate(new Date(s.lastBackupAt))} and doesn't have your latest changes.`
+    : 'You have no backup yet. If this phone is lost or reset, the vault is gone.';
+  return h('div', { class: 'nudge' },
+    h('p', null, h('b', null, 'Back up your vault'), h('span', null, text)),
+    h('div', { class: 'row-btns tight' },
+      h('button', { class: 'btn ghost sm', onclick: async () => { s.backupSnoozeUntil = Date.now() + 3 * 86400000; await save({ touch: false }); render(); } }, 'Later'),
+      h('button', { class: 'btn primary sm', onclick: () => push(backupScreen) }, 'Back up')));
+}
+
 // ---------- more ----------
 function moreTab() {
   const s = vault.settings;
   const autoSel = h('select', {
-    onchange: async (e) => { s.autoLock = Number(e.target.value); await save(); bumpIdle(); toast('Saved'); },
+    onchange: async (e) => { s.autoLock = Number(e.target.value); await save({ touch: false }); bumpIdle(); toast('Saved'); },
   }, AUTO_LOCK.map(([v, l]) => h('option', { value: v, selected: s.autoLock === v }, l)));
-  const dueCards = vault.cards.filter(hasDue);
+  const cal = buildIcs({ cards: vault.cards, gifts: vault.gifts }).counts;
+  const calParts = [[cal.bills, 'bill due date', 'bill due dates'], [cal.fees, 'annual fee', 'annual fees'], [cal.expiry, 'card expiry', 'card expiries'], [cal.gifts, 'gift card expiry', 'gift card expiries']]
+    .filter(([n]) => n).map(([n, one, many]) => `${n} ${n > 1 ? many : one}`);
   const last = s.lastBackupAt ? fmtDate(new Date(s.lastBackupAt)) : 'Never';
   return h('div', { class: 'page' },
     topBar('More'),
@@ -758,13 +1013,13 @@ function moreTab() {
           }, 'Turn off')
           : h('button', { class: 'btn primary sm', onclick: async () => { if (await enableFaceId()) render(); } }, 'Turn on')),
       h('button', { class: 'field link-row', onclick: () => push(changePassScreen) }, h('span', { class: 'val' }, 'Change passphrase'), icon('back', 'ic flip'))),
-    h('h3', { class: 'sect' }, 'Bill reminders'),
+    h('h3', { class: 'sect' }, 'Reminders'),
     h('div', { class: 'group' },
       h('div', { class: 'field col' },
-        h('p', { class: 'muted small' }, dueCards.length
-          ? `Adds the next 12 due dates for ${dueCards.length} card${dueCards.length > 1 ? 's' : ''} to your Calendar, with alerts. Only the card name goes into Calendar, never the number.`
-          : 'Set a due date on a card first.'),
-        h('button', { class: 'btn primary', disabled: !dueCards.length, onclick: exportCalendar }, icon('cal'), 'Add to Calendar'))),
+        h('p', { class: 'muted small' }, calParts.length
+          ? `Adds ${calParts.join(', ')} to your Calendar, with alerts. Only names go into Calendar, never numbers, codes or PINs. Paid bills are left out. Add again after changes.`
+          : 'Set a bill due date, annual fee month or expiry on a card, or an expiry on a gift card, first.'),
+        h('button', { class: 'btn primary', disabled: !calParts.length, onclick: exportCalendar }, icon('cal'), 'Add to Calendar'))),
     h('h3', { class: 'sect' }, 'Backup'),
     h('div', { class: 'group' },
       h('div', { class: 'field col' },
@@ -812,14 +1067,14 @@ async function shareOrDownload(bytes, filename, type) {
 }
 
 function exportCalendar() {
-  const { text, events } = buildIcs(vault.cards.filter(hasDue));
+  const { text, events } = buildIcs({ cards: vault.cards, gifts: vault.gifts });
   expectAway();
   // Opening the file directly lets iOS show its "Add All" calendar sheet.
   const url = URL.createObjectURL(new Blob([text], { type: 'text/calendar' }));
-  const a = h('a', { href: url, download: 'card-bills.ics' });
+  const a = h('a', { href: url, download: 'card-vault-reminders.ics' });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  toast(`${events} due dates ready: tap Add All in Calendar`);
+  toast(`${events} reminders ready: tap Add All in Calendar`);
 }
 
 function backupScreen() {
@@ -834,13 +1089,13 @@ function backupScreen() {
         if (p1.value.length < 10) return (err.textContent = 'Use at least 10 characters.');
         if (p1.value !== p2.value) return (err.textContent = 'The passphrases do not match.');
         btn.disabled = true; btn.textContent = 'Encrypting…';
-        const bytes = await C.encryptBackup({ app: 'card-vault', v: 1, at: Date.now(), cards: vault.cards, gifts: vault.gifts }, p1.value);
+        const bytes = await C.encryptBackup({ app: 'card-vault', v: 1, at: Date.now(), cards: vault.cards, gifts: vault.gifts, loyalty: vault.loyalty }, p1.value);
         const d = new Date();
         const name = `card-vault-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.cvault`;
         const ok = await shareOrDownload(bytes, name, 'application/octet-stream');
         btn.disabled = false; btn.textContent = 'Create backup file';
         if (!ok) return;
-        vault.settings.lastBackupAt = Date.now(); await save(); pop(); toast('Backup created');
+        vault.settings.lastBackupAt = Date.now(); vault.settings.backupSnoozeUntil = 0; await save({ touch: false }); pop(); toast('Backup created');
       },
     },
     h('p', { class: 'muted' }, 'The backup is one encrypted file. Save it to Files or iCloud Drive. It opens only with the backup passphrase you set here, which can be the same as your vault passphrase.'),
@@ -872,14 +1127,15 @@ async function restoreFlow(duringSetup) {
           err.textContent = x instanceof C.BackupError ? x.message : 'Could not read this file.';
           btn.disabled = false; btn.textContent = 'Open backup'; return;
         }
-        const cards = Array.isArray(data.cards) ? data.cards : [], gifts = Array.isArray(data.gifts) ? data.gifts : [];
+        const arr = (x) => (Array.isArray(x) ? x : []);
+        const cards = arr(data.cards), gifts = arr(data.gifts), loyalty = arr(data.loyalty);
         if (duringSetup) {
-          pendingRestore = { ...emptyVault(), cards, gifts };
+          pendingRestore = { ...emptyVault(), cards, gifts, loyalty };
           stack = []; render(); return;
         }
         // Merge: add what is missing, update what the backup also has. Nothing is dropped.
         let added = 0, updated = 0;
-        for (const [list, incoming] of [[vault.cards, cards], [vault.gifts, gifts]]) {
+        for (const [list, incoming] of [[vault.cards, cards], [vault.gifts, gifts], [vault.loyalty, loyalty]]) {
           for (const r of incoming) {
             const i = list.findIndex((x) => x.id === r.id);
             if (i >= 0) { list[i] = r; updated++; } else { list.push(r); added++; }
@@ -887,7 +1143,7 @@ async function restoreFlow(duringSetup) {
         }
         await save(); stack = []; render(); toast(`Restored: ${added} added, ${updated} updated`);
       },
-    }, h('p', { class: 'muted' }, `${file.name}. Cards and gift cards in the backup are added to this vault; existing entries with the same ID are replaced by the backup copy.`),
+    }, h('p', { class: 'muted' }, `${file.name}. Cards, gift cards and loyalty cards in the backup are added to this vault; existing entries with the same ID are replaced by the backup copy.`),
     input('Backup passphrase', pass), err, btn));
   push(screen);
   if (duringSetup) { root.replaceChildren(screen()); }

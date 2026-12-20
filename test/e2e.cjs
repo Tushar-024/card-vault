@@ -8,7 +8,7 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   const p = await ctx.newPage();
   const problems = [];
   p.on('console', (m) => { if (['error', 'warning'].includes(m.type())) problems.push(m.text()); });
-  p.on('pageerror', (e) => problems.push('PAGEERROR ' + e.message));
+  p.on('pageerror', (e) => { problems.push('PAGEERROR ' + e.message); console.log('PAGEERROR', e.message, e.stack?.split('\n')[1]); });
   const cdp = await ctx.newCDPSession(p);
   await cdp.send('WebAuthn.enable');
   const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
@@ -30,18 +30,28 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
     await p.fill('input[name=holder]', 'TEST USER'); await p.fill('input[name=bank]', bank); await p.fill('input[name=cardname]', name);
     if (opts.due) { await p.selectOption('select[name=dueMode]', 'day'); await p.selectOption('select[name=dueDay]', String(opts.due)); }
     if (opts.bill) { await p.selectOption('select[name=dueMode]', 'bill'); await p.selectOption('select[name=billDay]', String(opts.bill)); await p.fill('input[name=after]', '20'); }
+    if (opts.fee) { await p.fill('input[name=limit]', '500000'); await p.fill('input[name=fee]', '2500'); await p.selectOption('select[name=feeMonth]', '1'); await p.fill('input[name=waiver]', '300000'); await p.fill('textarea[name=rewards]', 'Swiggy, Zomato 10x\nFuel surcharge waiver\n8 lounge visits a year'); }
     if (opts.shot) await shot(p, opts.shot);
     await p.click('button[type=submit]'); await p.waitForSelector('.tabs');
   };
-  await add('4111111111111111', '0829', '123', 'HDFC Bank', 'Regalia Gold', { due: 5, shot: '04-add-card' });
+  await add('4111111111111111', '0829', '123', 'HDFC Bank', 'Regalia Gold', { due: 5, fee: true, shot: '04-add-card' });
   await add('6521123456789012', '1128', '456', 'SBI Card', 'BPCL Octane', { bill: 22 });
-  await add('378282246310005', '0330', '7890', 'American Express', 'Platinum Travel');
+  await add('378282246310005', '0127', '7890', 'American Express', 'Platinum Travel');
   await p.waitForTimeout(400); await shot(p, '05-cards-list');
   await p.click('.cc-item >> nth=0'); await p.waitForSelector('.detail');
   await p.click('[aria-label="Show Card number"]');
   console.log('revealed:', await p.locator('.field .val.mono').first().textContent());
   await shot(p, '06-card-detail');
+  await p.click('text=Mark paid'); await p.waitForSelector('text=Undo');
+  console.log('after mark paid:', (await p.locator('.detail .group >> nth=1').innerText()).replace(/\n/g, ' | '));
+  await p.evaluate(() => window.scrollTo(0, 500)); await shot(p, '06b-card-detail-paid');
   await p.click('[aria-label=Back]');
+  console.log('nudge before backup:', await p.locator('.nudge').count()); await shot(p, '05d-nudge');
+  console.log('card chips:', JSON.stringify(await p.locator('.chip-col').allInnerTexts()));
+  await p.click('.fchips >> text=Due soon');
+  await p.click('.fchips >> text=All');
+  await p.fill('input.search', 'fuel'); console.log('search fuel:', await p.locator('.cc-item').count(), await p.locator('.reward-hit').allInnerTexts());
+  await shot(p, '05c-reward-search'); await p.fill('input.search', '');
 
   // search + filters on cards
   await p.fill('input.search', 'sbi'); console.log('filter sbi:', await p.locator('.cc-item').count());
@@ -62,16 +72,54 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await p.click('.fchips >> text=Expiring soon'); console.log('chip expiring:', await p.locator('.gift-item').count());
   await p.click('.fchips >> text=All'); await p.fill('input.search', 'amazon'); console.log('search amazon:', await p.locator('.gift-item').count());
   await shot(p, '08b-gifts-filter'); await p.fill('input.search', '');
+  // spends on a gift card
+  await p.click('.gift-item >> text=…4444'); await p.click('text=Record a spend');
+  await p.fill('.form input >> nth=0', '200'); await p.fill('.form input >> nth=1', 'Shoes'); await p.click('text=Save spend');
+  await p.waitForSelector('text=Spends'); console.log('after spend:', await p.locator('.gift-hero').innerText().then((t) => t.replace(/\n/g, ' ')));
+  await shot(p, '08c-gift-spend');
+  await p.click('text=Record a spend'); await p.click('text=Spent it all'); await p.click('text=Save spend'); await p.waitForTimeout(200);
+  await p.click('[aria-label=Back]');
+  console.log('gift total after spends:', await p.locator('.total b').textContent(), 'used:', await p.locator('.old summary').textContent());
+  await shot(p, '08d-gifts-after-spend');
+
+  // loyalty cards, decoded with Chrome's barcode reader
+  await p.click('.tab >> text=Loyalty');
+  const addLoyalty = async (name, number, format) => {
+    await p.click('.head >> text=Add');
+    await p.fill('.form input >> nth=0', name); await p.fill('.form input >> nth=1', number); await p.selectOption('.form select', format);
+    await p.click('button[type=submit]'); await p.waitForSelector('.scan');
+    const decoded = await p.evaluate(async () => {
+      const svg = document.querySelector('.scan svg'); if (!svg) return 'no svg';
+      if (!('BarcodeDetector' in window)) return 'no detector';
+      const vb = svg.viewBox.baseVal; const scale = Math.max(4, Math.ceil(800 / vb.width));
+      const img = new Image(); img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+      await img.decode();
+      const c = document.createElement('canvas'); c.width = vb.width * scale; c.height = vb.height * scale;
+      const g = c.getContext('2d'); g.imageSmoothingEnabled = false; g.drawImage(img, 0, 0, c.width, c.height);
+      const r = await new BarcodeDetector().detect(c);
+      return r.map((x) => `${x.format}:${x.rawValue}`).join(',') || 'nothing found';
+    });
+    console.log(`loyalty ${format}:`, decoded);
+    return decoded;
+  };
+  await addLoyalty('Starbucks Rewards', 'SBUX-12345678', 'qr'); await shot(p, '13-loyalty-qr'); await p.click('[aria-label=Back]');
+  await addLoyalty('Decathlon', 'DC2026123456', 'code128'); await shot(p, '13b-loyalty-128'); await p.click('[aria-label=Back]');
+  await addLoyalty('More Rewards', '400638133393', 'ean13'); await p.click('[aria-label=Back]');
+  await p.click('.head >> text=Add'); await p.fill('.form input >> nth=0', 'Bad'); await p.fill('.form input >> nth=1', '123'); await p.selectOption('.form select', 'ean13');
+  console.log('ean13 bad number:', await p.locator('.form .err').textContent()); await p.click('[aria-label=Back]');
+  await shot(p, '13c-loyalty-list');
 
   // more, calendar, backup
   await p.click('.tab >> text=More'); await p.waitForTimeout(200); await shot(p, '09-more');
   const [ics] = await Promise.all([p.waitForEvent('download'), p.click('text=Add to Calendar')]);
   await ics.saveAs(`${OUT}/bills.ics`);
+  console.log('calendar:', await p.locator('text=Adds ').first().textContent());
   await p.click('text=Back up');
   await p.fill('.form input >> nth=0', 'backup pass 123'); await p.fill('.form input >> nth=1', 'backup pass 123');
   const [bk] = await Promise.all([p.waitForEvent('download'), p.click('text=Create backup file')]);
   await bk.saveAs(`${OUT}/backup.cvault`);
   await p.waitForTimeout(300);
+  await p.click('.tab >> text=Cards'); console.log('nudge after backup:', await p.locator('.nudge').count());
 
   // lock + face id unlock
   await p.click('[aria-label="Lock now"]'); await p.waitForSelector('text=Vault locked'); await shot(p, '10-locked');
@@ -109,6 +157,7 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await p2.click('text=Create vault'); await p2.click('text=Not now'); await p2.waitForSelector('.tabs');
   console.log('restored cards:', await p2.locator('.cc-item').count());
   await p2.click('.tab >> text=Gift cards'); console.log('restored gifts:', await p2.locator('.gift-item').count());
+  await p2.click('.tab >> text=Loyalty'); console.log('restored loyalty:', await p2.locator('.gift-item').count()); await p2.click('.tab >> text=Gift cards');
   await p2.waitForTimeout(300); await shot(p2, '12-light-gifts');
 
   // install screen for iPhone Safari
