@@ -1,6 +1,6 @@
 // Offline app shell, cache-first. A new version installs in the background and waits until
 // the page asks it to take over (the "Update now" button).
-const VERSION = 'v1.3.0';
+const VERSION = 'v1.4.0';
 const CACHE = `card-vault-${VERSION}`;
 const SHELL = [
   '/', '/index.html', '/app.css', '/manifest.webmanifest',

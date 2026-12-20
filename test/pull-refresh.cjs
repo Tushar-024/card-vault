@@ -1,0 +1,32 @@
+const { chromium } = require('playwright'); const fs = require('fs');
+const dir = process.argv[2], OUT = process.argv[3];
+(async () => {
+  const b = await chromium.launch({ channel: 'chrome', headless: true });
+  const ctx = await b.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, colorScheme: 'dark' });
+  const p = await ctx.newPage(); const errs = [];
+  p.on('pageerror', (e) => errs.push(e.message));
+  const cdp = await ctx.newCDPSession(p);
+  const pull = async (dist, snap) => {
+    const t = (type, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: 195, y }] });
+    await t('touchStart', 200);
+    for (let y = 200; y <= 200 + dist; y += 20) await t('touchMove', y);
+    if (snap) await p.screenshot({ path: OUT + '/' + snap + '.png' });
+    await t('touchEnd');
+  };
+  await p.goto('process.argv[4] || 'http://localhost:5178/''); await p.waitForSelector('.gate');
+  await p.evaluate(() => navigator.serviceWorker.ready); await p.waitForTimeout(500);
+  await p.fill('input[placeholder=Passphrase]', 'correct horse battery'); await p.fill('input[placeholder="Repeat passphrase"]', 'correct horse battery');
+  await p.click('text=Create vault'); await p.click('text=Not now'); await p.waitForSelector('.tabs');
+  await pull(60); await p.waitForTimeout(700);
+  console.log('short pull toast:', await p.locator('.toast').count());
+  await pull(200, 'ptr-pulling'); await p.waitForSelector('.toast', { timeout: 5000 });
+  console.log('full pull, no update:', await p.locator('.toast').textContent(), '| still unlocked:', await p.locator('.tabs').count() === 1);
+  const sw = fs.readFileSync(dir + '/sw.js', 'utf8'); fs.writeFileSync(dir + '/sw.js', sw.replace("v1.4.0'", "v1.4.1-test'"));
+  await p.waitForTimeout(800);
+  await Promise.all([p.waitForNavigation({ timeout: 20000 }), pull(200)]);
+  await p.waitForSelector('.gate');
+  console.log('after pull with update: locked =', await p.locator('text=Vault locked').count() === 1, 'caches =', await p.evaluate(() => caches.keys()));
+  fs.writeFileSync(dir + '/sw.js', sw);
+  console.log('errors:', errs.length ? errs : 'none');
+  await b.close();
+})().catch((e) => { console.error('FAIL', e.message); process.exit(1); });

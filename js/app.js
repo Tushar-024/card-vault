@@ -9,7 +9,7 @@ import { FORMATS, toSvg, validate as validateCode } from './barcode.js';
 import { parseGiftCards, BRANDS } from './giftparse.js';
 import { buildIcs, cardLabel } from './ics.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const IDLE_LOCK_MS = 2 * 60_000;
 const REVEAL_MS = 20_000;
 const CLIPBOARD_CLEAR_MS = 45_000;
@@ -73,6 +73,7 @@ const ICONS = {
   loyalty: 'M4 5v14M7.5 5v14M10 5v14M14 5v14M16.5 5v14M20 5v14',
   check: 'M5 12.5l4.5 4.5L19 7.5',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4',
 };
 function icon(name, cls = 'ic') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -1193,6 +1194,78 @@ async function watchForUpdates() {
   poll();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 }
+
+// ---------- pull down to refresh ----------
+// Home Screen apps on iOS have no pull-to-refresh, and a real reload would lock the vault.
+// Pulling down instead checks for a new version (installs it if found) and redraws the screen.
+const PULL_TRIGGER = 64;
+let pullStartY = null, pullDist = 0, refreshing = false;
+const ptr = h('div', { class: 'ptr', 'aria-hidden': 'true' }, icon('refresh'));
+
+function waitInstalled(worker, ms) {
+  return new Promise((resolve) => {
+    if (!worker || worker.state === 'installed' || worker.state === 'activated') return resolve();
+    const t = setTimeout(resolve, ms);
+    worker.addEventListener('statechange', () => { if (worker.state !== 'installing') { clearTimeout(t); resolve(); } });
+  });
+}
+
+async function pullRefresh() {
+  refreshing = true;
+  ptr.classList.add('spin');
+  const started = Date.now();
+  let offline = navigator.onLine === false, waiting = null;
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg && !offline) {
+      try { await reg.update(); } catch { offline = true; }
+      await waitInstalled(reg.installing, 15_000);
+      if (reg.waiting && navigator.serviceWorker.controller) waiting = reg.waiting;
+    }
+  } catch { /* no service worker: just redraw */ }
+  await new Promise((r) => setTimeout(r, Math.max(0, 500 - (Date.now() - started))));
+  if (waiting) {
+    toast('Installing the new version…');
+    wantReload = true;
+    waiting.postMessage({ type: 'SKIP_WAITING' });
+    return;
+  }
+  // Redraw (due dates, chips) unless a form is open, so nothing typed is lost.
+  if (!root.querySelector('form')) render();
+  ptr.classList.remove('spin', 'show');
+  ptr.style.transform = '';
+  refreshing = false;
+  toast(offline ? 'Offline: could not check for updates' : 'Up to date');
+}
+
+addEventListener('touchstart', (e) => {
+  if (refreshing || e.touches.length !== 1 || window.scrollY > 0 || document.querySelector('.modal-wrap')) return;
+  if (e.target.closest?.('textarea, select, .fchips')) return;
+  pullStartY = e.touches[0].clientY; pullDist = 0;
+}, { passive: true });
+
+addEventListener('touchmove', (e) => {
+  if (pullStartY == null) return;
+  const dy = e.touches[0].clientY - pullStartY;
+  if (dy <= 0 || window.scrollY > 0) { pullDist = 0; ptr.classList.remove('show'); ptr.style.transform = ''; return; }
+  pullDist = Math.min(dy * 0.5, 110);
+  if (!ptr.isConnected) document.body.append(ptr);
+  ptr.classList.add('show');
+  ptr.classList.toggle('ready', pullDist >= PULL_TRIGGER);
+  ptr.style.transform = `translate(-50%, ${pullDist}px) rotate(${Math.min(pullDist / PULL_TRIGGER, 1) * 270}deg)`;
+}, { passive: true });
+
+addEventListener('touchend', () => {
+  if (pullStartY == null) return;
+  pullStartY = null;
+  if (pullDist >= PULL_TRIGGER) {
+    ptr.style.transform = `translate(-50%, ${PULL_TRIGGER}px)`;
+    pullRefresh();
+  } else {
+    ptr.classList.remove('show', 'ready'); ptr.style.transform = '';
+  }
+  pullDist = 0;
+}, { passive: true });
 
 // ---------- boot ----------
 async function boot() {
