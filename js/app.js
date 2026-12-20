@@ -7,7 +7,7 @@ import {
 import { parseGiftCards, BRANDS } from './giftparse.js';
 import { buildIcs, cardLabel } from './ics.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const IDLE_LOCK_MS = 2 * 60_000;
 const REVEAL_MS = 20_000;
 const CLIPBOARD_CLEAR_MS = 45_000;
@@ -22,6 +22,8 @@ let meta = null;   // stored key material (no secrets in the clear)
 let dek = null;    // vault key, only while unlocked
 let vault = null;  // decrypted { cards, gifts, settings }
 let tab = 'cards';
+const freshFilters = () => ({ cards: { q: '', chip: 'all' }, gifts: { q: '', chip: 'all' } });
+let filters = freshFilters();
 let stack = [];    // pushed screens: functions returning a DOM node
 let hiddenAt = 0;
 // Before opening a share sheet, file picker or Face ID: if the app is hidden within 10 s,
@@ -65,6 +67,7 @@ const ICONS = {
   face: 'M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3M9 9v1M15 9v1M12 9v4h-1M9 16c1.5 1 4.5 1 6 0',
   cal: 'M4 6h16v15H4zM4 10h16M8 3v4M16 3v4',
   paste: 'M9 4h6v3H9zM7 5H5v16h14V5h-2',
+  search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-5-5',
 };
 function icon(name, cls = 'ic') {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -122,7 +125,7 @@ function emptyVault() {
 
 // ---------- lock / unlock ----------
 function lock() {
-  dek = null; vault = null; stack = []; tab = 'cards';
+  dek = null; vault = null; stack = []; tab = 'cards'; filters = freshFilters();
   document.querySelectorAll('.modal-wrap, .toast').forEach((m) => m.remove());
   clearTimeout(idleTimer); clearTimeout(toastTimer);
   render();
@@ -360,13 +363,58 @@ function sortedCards() {
   return [...vault.cards].sort((a, b) => (b.pinned - a.pinned) || (a.addedAt - b.addedAt));
 }
 
+// ---------- search + filter chips ----------
+const norm = (s) => String(s ?? '').toLowerCase();
+const uniq = (xs) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+/** Search box plus a row of chips. Updates `f` and calls onChange; never re-renders the page, so the keyboard stays up. */
+function filterBar(f, chips, onChange, placeholder) {
+  if (!chips.some(([id]) => id === f.chip)) f.chip = 'all';
+  const q = h('input', { type: 'search', class: 'search', placeholder, value: f.q, autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'search', 'aria-label': placeholder });
+  q.addEventListener('input', () => { f.q = q.value; onChange(); });
+  q.addEventListener('keydown', (e) => e.key === 'Enter' && q.blur());
+  const btns = chips.map(([id, label]) => {
+    const b = h('button', { type: 'button', class: `chip-btn ${f.chip === id ? 'on' : ''}`, 'aria-pressed': String(f.chip === id) }, label);
+    b.addEventListener('click', () => {
+      f.chip = id;
+      btns.forEach((x) => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-pressed', String(on)); });
+      onChange();
+    });
+    return b;
+  });
+  return h('div', { class: 'filter' }, h('div', { class: 'search-wrap' }, icon('search', 'ic sm'), q), chips.length > 1 && h('div', { class: 'fchips' }, btns));
+}
+
+const DUE_SOON_DAYS = 7;
+const EXPIRING_DAYS = 30;
+
+function cardMatches(c, f) {
+  if (f.chip === 'due') { const d = hasDue(c) && nextDue(c); if (!d || daysUntil(d) > DUE_SOON_DAYS) return false; }
+  else if (f.chip.startsWith('bank:') && c.bank !== f.chip.slice(5)) return false;
+  const q = norm(f.q).trim();
+  if (!q) return true;
+  const hay = norm([c.bank, c.name, c.holder, NETWORKS[cardNetwork(c)], last4(c.number), c.notes].join(' '));
+  return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
 function cardsTab() {
   const cards = sortedCards();
+  const f = filters.cards;
+  const banks = uniq(cards.map((c) => c.bank));
+  const chips = [['all', 'All'], ['due', 'Due soon'], ...(banks.length > 1 ? banks.map((b) => [`bank:${b}`, b]) : [])];
+  const list = h('div', { class: 'cc-list' });
+  const fill = () => {
+    const shown = cards.filter((c) => cardMatches(c, f));
+    list.replaceChildren(...(shown.length
+      ? shown.map((c) => h('button', { class: 'cc-item', onclick: () => push(() => cardDetail(c.id)) }, cardFace(c), dueChip(c)))
+      : [h('p', { class: 'none muted' }, f.chip === 'due' && !f.q ? `No bills due in the next ${DUE_SOON_DAYS} days.` : 'No cards match.')]));
+  };
   return h('div', { class: 'page' },
     topBar('Cards'),
     h('div', { class: 'head' }, h('h1', null, 'Cards'), h('button', { class: 'btn primary sm', onclick: () => push(() => cardForm()) }, icon('plus'), 'Add')),
+    cards.length > 1 && filterBar(f, chips, fill, 'Search bank, card, last 4'),
     cards.length
-      ? h('div', { class: 'cc-list' }, cards.map((c) => h('button', { class: 'cc-item', onclick: () => push(() => cardDetail(c.id)) }, cardFace(c), dueChip(c))))
+      ? (fill(), list)
       : h('div', { class: 'empty' }, h('p', null, 'No cards yet.'), h('p', { class: 'muted' }, 'Tip: in the card number field, iOS can scan the card with the camera from the AutoFill bar or with Scan Text.')));
 }
 
@@ -541,21 +589,49 @@ function giftItem(g) {
       st !== 'active' && h('span', { class: 'gi-exp' }, st === 'used' ? 'Used' : 'Expired')));
 }
 
+function giftMatches(g, f) {
+  if (f.chip === 'soon') {
+    if (giftState(g) !== 'active' || !g.expiry || daysUntil(new Date(g.expiry + 'T00:00:00')) > EXPIRING_DAYS) return false;
+  } else if (f.chip.startsWith('brand:') && g.brand !== f.chip.slice(6)) return false;
+  const q = norm(f.q).trim();
+  if (!q) return true;
+  const hay = norm([g.brand, String(g.code).slice(-4), g.amount, g.notes].join(' '));
+  return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
 function giftsTab() {
   const gifts = [...vault.gifts].sort((a, b) => (a.expiry || '9999').localeCompare(b.expiry || '9999'));
-  const active = gifts.filter((g) => giftState(g) === 'active');
-  const old = gifts.filter((g) => giftState(g) !== 'active');
-  const total = active.reduce((s, g) => s + (Number(g.amount) || 0), 0);
+  const f = filters.gifts;
+  const brands = uniq(gifts.map((g) => g.brand));
+  const chips = [['all', 'All'], ['soon', 'Expiring soon'], ...(brands.length > 1 ? brands.map((b) => [`brand:${b}`, b]) : [])];
+  const totalBox = h('div', { class: 'total' });
+  const activeList = h('div', { class: 'gift-list' });
+  const oldSummary = h('summary');
+  const oldList = h('div', { class: 'gift-list' });
+  const oldBox = h('details', { class: 'old' }, oldSummary, oldList);
+  const fill = () => {
+    const shown = gifts.filter((g) => giftMatches(g, f));
+    const active = shown.filter((g) => giftState(g) === 'active');
+    const old = shown.filter((g) => giftState(g) !== 'active');
+    const total = active.reduce((s, g) => s + (Number(g.amount) || 0), 0);
+    totalBox.hidden = !active.length;
+    totalBox.replaceChildren(h('span', { class: 'muted' }, `${active.length} active`), h('b', null, money(total)));
+    activeList.replaceChildren(...(active.length ? active.map(giftItem)
+      : [h('p', { class: 'none muted' }, f.chip === 'soon' && !f.q ? `Nothing expires in the next ${EXPIRING_DAYS} days.` : 'No active gift cards match.')]));
+    oldBox.hidden = !old.length;
+    oldSummary.textContent = `Used or expired (${old.length})`;
+    oldList.replaceChildren(...old.map(giftItem));
+  };
+  if (gifts.length) fill();
   return h('div', { class: 'page' },
     topBar('Gift cards'),
     h('div', { class: 'head' }, h('h1', null, 'Gift cards'),
       h('div', { class: 'row-btns tight' },
         h('button', { class: 'btn ghost sm', onclick: () => push(() => giftForm()) }, icon('plus'), 'Add'),
         h('button', { class: 'btn primary sm', onclick: () => push(pasteScreen) }, icon('paste'), 'Paste'))),
-    active.length > 0 && h('div', { class: 'total' }, h('span', { class: 'muted' }, `${active.length} active`), h('b', null, money(total))),
+    gifts.length > 1 && filterBar(f, chips, fill, 'Search brand, last 4, amount'),
     gifts.length
-      ? [h('div', { class: 'gift-list' }, active.map(giftItem)),
-        old.length > 0 && h('details', { class: 'old' }, h('summary', null, `Used or expired (${old.length})`), h('div', { class: 'gift-list' }, old.map(giftItem)))]
+      ? [totalBox, activeList, oldBox]
       : h('div', { class: 'empty' }, h('p', null, 'No gift cards yet.'), h('p', { class: 'muted' }, 'Copy the voucher email or SMS, then tap Paste. Card Vault finds the codes, PINs, amounts and expiry dates.')));
 }
 

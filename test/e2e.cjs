@@ -43,6 +43,13 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await shot(p, '06-card-detail');
   await p.click('[aria-label=Back]');
 
+  // search + filters on cards
+  await p.fill('input.search', 'sbi'); console.log('filter sbi:', await p.locator('.cc-item').count());
+  await p.fill('input.search', '0005'); console.log('filter 0005:', await p.locator('.cc-item').count());
+  await p.fill('input.search', '');
+  await p.click('.fchips >> text=HDFC Bank'); console.log('chip HDFC:', await p.locator('.cc-item').count());
+  await p.click('.fchips >> text=Due soon'); console.log('chip due soon:', await p.locator('.cc-item').count(), await p.locator('.none').textContent().catch(() => ''));
+  await p.click('.fchips >> text=All'); await p.fill('input.search', 'visa'); await shot(p, '05b-cards-filter'); await p.fill('input.search', '');
   // gift cards via paste
   await p.click('.tab >> text=Gift cards');
   await p.click('.head >> text=Paste');
@@ -51,6 +58,10 @@ const shot = (p, n) => p.screenshot({ path: `${OUT}/${n}.png` });
   await p.click('text=Save selected'); await p.waitForSelector('.gift-list');
   await p.click('.head >> text=Add'); await p.fill('.form input >> nth=0', 'Amazon Pay'); await p.fill('.form input >> nth=1', 'AQ7X-K2LM9P-3RT4W'); await p.fill('.form input >> nth=3', '2000');
   await p.click('button[type=submit]'); await p.waitForSelector('.gift-list'); await p.waitForTimeout(300); await shot(p, '08-gifts');
+  await p.click('.fchips >> text=Myntra'); console.log('chip Myntra:', await p.locator('.gift-item').count(), await p.locator('.total b').textContent());
+  await p.click('.fchips >> text=Expiring soon'); console.log('chip expiring:', await p.locator('.gift-item').count());
+  await p.click('.fchips >> text=All'); await p.fill('input.search', 'amazon'); console.log('search amazon:', await p.locator('.gift-item').count());
+  await shot(p, '08b-gifts-filter'); await p.fill('input.search', '');
 
   // more, calendar, backup
   await p.click('.tab >> text=More'); await p.waitForTimeout(200); await shot(p, '09-more');

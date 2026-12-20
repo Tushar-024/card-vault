@@ -1,5 +1,5 @@
 // Offline app shell. Cache-first; a new version installs in the background and is used on next launch.
-const VERSION = 'v1.0.0';
+const VERSION = 'v1.1.0';
 const CACHE = `card-vault-${VERSION}`;
 const SHELL = [
   '/', '/index.html', '/app.css', '/manifest.webmanifest',
