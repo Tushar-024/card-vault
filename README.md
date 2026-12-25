@@ -1,7 +1,7 @@
 # Card Vault
 
 Private, offline vault for credit cards and gift cards, installed on iPhone as a Home Screen web app.
-Live: https://vault.example.com (static files only; no server stores anything).
+Static files only: no server, no account, no tracking. Host it on your own domain (see [Deploy your own](#deploy-your-own)).
 
 Inspired by TorchKeep (Android). Own code, not a port.
 
@@ -29,6 +29,17 @@ Inspired by TorchKeep (Android). Own code, not a port.
 
 ## Test
 - `npm test`: unit tests (node only)
-- `node test/serve.mjs "$PWD" 5173 &` then `NODE_PATH=~/.cache/site-shots/node_modules node test/e2e.cjs <outdir>`: full browser run with a virtual Face ID passkey (setup, cards, paste, calendar, backup, lock/unlock, restore), screenshots in `<outdir>`
+- `node test/serve.mjs "$PWD" 5173 &` then `node test/e2e.cjs <outdir>` (needs Playwright and Chrome installed): full browser run with a virtual Face ID passkey (setup, cards, paste, calendar, backup, lock/unlock, restore), screenshots in `<outdir>`
 
-Deploy: see `.claude/skills/deploy/SKILL.md`.
+## Deploy your own
+There is no build step. Serve the repo root over HTTPS from any static host, on your own domain.
+
+- **Vercel:** import the repo, or run `vercel deploy --prod`. `vercel.json` already sets the security headers.
+- **Any other host:** copy the headers from `vercel.json` into your host's config. The CSP (`connect-src 'none'`) is what stops the app from making network requests, so don't skip it.
+- **Choose the hostname before you add cards.** The Face ID passkey and the stored vault belong to that exact hostname. To move later, export a backup and restore it on the new one.
+- **Shipping an update:** bump `VERSION` in both `sw.js` and `js/app.js`. Installed phones then show an "Update available" bar.
+
+Then open the site in Safari on the iPhone and choose Share → Add to Home Screen.
+
+## License
+MIT, see [LICENSE](LICENSE). Vendored code keeps its own licence, see `js/vendor/README.md`.
